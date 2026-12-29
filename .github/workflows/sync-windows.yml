@@ -1,0 +1,250 @@
+name: Sync Windows releases
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/sync-windows.yml']
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+
+permissions: {}
+concurrency:
+  group: public-windows-releases
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'DeskcoopApp/Deskcoop-Downloads' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'push' && github.actor == 'deskcoop-publisher[bot]'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Request a short-lived application token for Downloads only
+        id: publisher
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: Iv23liHp7wqCLvAv8SVy
+          owner: DeskcoopApp
+          repositories: Deskcoop-Downloads
+          permission-contents: write
+      - name: Check stable versions and sync verified Windows files
+        shell: python
+        env:
+          PUBLISH_TOKEN: ${{ steps.publisher.outputs.token }}
+        run: |
+          """Copy only stable, already public Windows downloads from the official update service."""
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          from http.client import HTTPException
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.request
+
+          REPO = "DeskcoopApp/Deskcoop-Downloads"
+          ROOT = "https://api.github.com/repos/" + REPO
+          ORIGINS = ("https://updates.deskcoop.com", "https://updates.deskcoop.workers.dev")
+          BOT = "deskcoop-publisher[bot]"
+          START = (15, 5, 0)
+          NOTE = ("Download Setup to install Deskcoop, or Portable if you use the portable edition. "
+                  "Verify the SHA-256 checksum against SHA256SUMS.txt.")
+          VERSION = re.compile(r"v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})")
+          DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
+
+          def require(ok, why):
+              if not ok:
+                  raise ValueError(why)
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          http = urllib.request.build_opener(NoRedirect)
+          http.addheaders = [("User-Agent", "Deskcoop-Publisher")]
+          def api(path, method="GET", data=None, file=None):
+              headers = {"Authorization": "Bearer " + os.environ["PUBLISH_TOKEN"],
+                         "Accept": "application/vnd.github+json", "User-Agent": "Deskcoop-Publisher",
+                         "X-GitHub-Api-Version": "2022-11-28"}
+              base = ROOT
+              body = None
+              if data is not None:
+                  headers["Content-Type"] = "application/json"
+                  body = json.dumps(data).encode()
+              if file is not None:
+                  base = "https://uploads.github.com/repos/" + REPO
+                  headers["Content-Type"] = "application/octet-stream"
+                  headers["Content-Length"] = str(file.stat().st_size)
+                  body = file.open("rb")
+              try:
+                  req = urllib.request.Request(base + path, body, headers, method=method)
+                  with http.open(req, timeout=180) as res:
+                      return json.load(res)
+              finally:
+                  if file is not None:
+                      body.close()
+
+          def version(tag):
+              match = VERSION.fullmatch(tag or "")
+              return tuple(map(int, match.groups())) if match else ()
+
+          def names(tag):
+              return ["deskcoop-" + tag[1:] + suffix for suffix in ("-Portable.exe", "-Setup.exe")] + ["SHA256SUMS.txt"]
+
+          def verified_bot(actor):
+              return actor.get("login") == BOT and actor.get("id") == 375078288
+
+          def files(release, target=False, partial=False):
+              tag = release["tag_name"]
+              require(version(tag) >= START and release["prerelease"] is False and
+                      release["draft"] is partial, "Unexpected release")
+              if target:
+                  require(verified_bot(release["author"]), "Unrecognized publisher")
+              found = {}
+              for a in release["assets"]:
+                  name = a["name"]
+                  require(name in names(tag) and name not in found and a["state"] == "uploaded", "Invalid asset")
+                  if target:
+                      require(verified_bot(a["uploader"]), "Unrecognized uploader")
+                  require(DIGEST.fullmatch(a.get("digest") or "") and 0 < a["size"] <=
+                          (1024 if name.endswith(".txt") else 2147483647), "Invalid digest or size")
+                  found[name] = a["digest"]
+              require(partial or set(found) == set(names(tag)), "Missing asset")
+              return found
+
+          def public(path, limit, dest=None, missing=False):
+              # No credentials are sent on public requests. Never follow a link from the feed.
+              for attempt in range(4):
+                  url = ORIGINS[attempt % 2] + path
+                  if attempt >= 2:
+                      time.sleep(2)
+                  try:
+                      try:
+                          response = http.open(url, timeout=90)
+                      except urllib.error.HTTPError as err:
+                          if missing and err.code == 404:
+                              return None
+                          if err.code != 302:
+                              raise
+                          url = err.headers.get("Location", "")
+                          require(url.startswith("https://release-assets.githubusercontent.com/"), "Unknown file host")
+                          response = http.open(url, timeout=120)
+                      with response as stream:
+                          require(stream.status == 200, "Not a complete response")
+                          if dest is None:
+                              data = stream.read(limit + 1)
+                              require(0 < len(data) <= limit, "Unexpected response size")
+                              return data
+                          digest, total = hashlib.sha256(), 0
+                          with dest.open("wb") as out:
+                              while chunk := stream.read(1024 * 1024):
+                                  total += len(chunk)
+                                  require(total <= limit, "File too large")
+                                  out.write(chunk)
+                                  digest.update(chunk)
+                          require(total > 0, "Empty file")
+                          return "sha256:" + digest.hexdigest()
+                  except (OSError, ValueError, HTTPException):
+                      if attempt == 3:
+                          raise RuntimeError("Official public file unavailable") from None
+
+          def checksums(tag, raw):
+              require(raw and len(raw) <= 1024, "Checksums unavailable")
+              out = {}
+              for line in raw.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n"):
+                  digest, name = line.split("  ", 1)
+                  require(name in names(tag)[:2] and name not in out and DIGEST.fullmatch("sha256:" + digest),
+                          "Invalid checksum line")
+                  out[name] = "sha256:" + digest
+              require(len(out) == 2, "Missing Windows edition")
+              out["SHA256SUMS.txt"] = "sha256:" + hashlib.sha256(raw).hexdigest()
+              return out
+
+          def copy(tag, existing, current, feed):
+              expected = files(feed) if tag == current else None
+              if existing and not existing["draft"]:
+                  present = files(existing, True)
+                  require(expected is None or present == expected, "Published file differs. Refusing replacement.")
+                  return
+              raw = public("/" + tag + "/SHA256SUMS.txt", 1024, missing=tag != current)
+              if raw is None:
+                  return
+              verified = checksums(tag, raw)
+              require(expected is None or verified == expected, "Checksum file differs from the stable feed")
+              title = "Deskcoop " + tag[1:] + " for Windows"
+              with tempfile.TemporaryDirectory() as temp:
+                  folder = Path(temp)
+                  (folder / "SHA256SUMS.txt").write_bytes(raw)
+                  for name in names(tag)[:2]:
+                      digest = public("/" + tag + "/" + name, 2147483647, folder / name)
+                      require(digest == verified[name], "Integrity check failed")
+                  require(public("/" + tag + "/SHA256SUMS.txt", 1024) == raw, "Release changed during download")
+                  # The publishing pipeline may have finished while the files were in transit.
+                  matches = [r for r in api("/releases?per_page=100") if r["tag_name"] == tag]
+                  require(len(matches) <= 1, "Duplicate release")
+                  if matches:
+                      existing = matches[0]
+                      if not existing["draft"]:
+                          require(files(existing, True) == verified, "Conflicting published release")
+                          return
+                  draft = existing or api("/releases", "POST", {
+                      "tag_name": tag, "target_commitish": "main", "name": title, "body": NOTE,
+                      "draft": True, "prerelease": False})
+                  require(draft["name"] == title and draft["body"] == NOTE and draft["tag_name"] == tag, "Draft conflict")
+                  present = files(draft, True, True)
+                  endpoint = "/releases/" + str(int(draft["id"]))
+                  for name in names(tag):
+                      if name in present:
+                          require(present[name] == verified[name], "Conflicting draft asset")
+                      else:
+                          api(endpoint + "/assets?name=" + name, "POST", file=folder / name)
+                  ready = api(endpoint)
+                  require(ready["name"] == title and ready["body"] == NOTE and ready["tag_name"] == tag
+                          and files(ready, True, True) == verified, "Draft mismatch")
+                  latest = api("/releases/latest")
+                  files(latest, True)
+                  publish_latest = version(tag) > version(latest["tag_name"])
+                  result = api(endpoint, "PATCH", {"draft": False, "make_latest": "true" if publish_latest else "false"})
+                  require(result["tag_name"] == tag and files(result, True) == verified, "Published file check failed")
+                  print("Published and verified", tag)
+
+          def run():
+              require(os.environ["GITHUB_REPOSITORY"] == REPO and os.environ["GITHUB_REF"] == "refs/heads/main",
+                      "Unexpected workflow context")
+              target = api("")
+              require(target["id"] == 1516344364 and target["full_name"] == REPO and not target["private"]
+                      and not target["fork"], "Unexpected repository")
+              feed = json.loads(public("/latest.json", 524288))
+              files(feed)
+              current = feed["tag_name"]
+              items = api("/releases?per_page=100")
+              known = {r["tag_name"]: r for r in items}
+              require(len(items) == len(known), "Duplicate tag")
+              latest = api("/releases/latest")
+              files(latest, True)
+              previous = version(latest["tag_name"])
+              require(version(current) >= previous, "Waiting for the update feed to catch up")
+              # Also recover intervening patch versions announced between polls.
+              major, minor, patch = version(current)
+              start = previous[2] + 1 if previous[:2] == (major, minor) else 0
+              pending = ["v%d.%d.%d" % (major, minor, n) for n in range(max(start, patch-20), patch)]
+              failures = []
+              for tag in pending + [current]:
+                  try:
+                      copy(tag, known.get(tag), current, feed)
+                  except Exception as exc:
+                      print("::error::Could not sync", tag, type(exc).__name__)
+                      failures.append(tag)
+              require(not failures, "One or more Windows releases require another check")
+              print("Verified current Windows version", current)
+
+          if __name__ == "__main__":
+              try:
+                  run()
+              except Exception as exc:
+                  print("::error::Release check failed", type(exc).__name__)
+                  raise SystemExit(1)
